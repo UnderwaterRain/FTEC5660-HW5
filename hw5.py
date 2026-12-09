@@ -97,8 +97,208 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
     ### YOUR CODE HERE
+
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+
+    # Start with the original instructions and establish
+    # a baseline score on the check set.
+    best = INITIAL_INSTRUCTIONS
+    best_check_score, _ = score(llm, best, check)
+
+    print(f"Initial check score: {best_check_score:.1f}%")
+
+    # Keep the number of rounds within the assignment limit.
+    rounds = max(0, min(max_rounds, MAX_ROUNDS))
+
+    question_kinds = [
+        "change",
+        "growth",
+        "share",
+        "by how much",
+        "average",
+        "ratio"
+    ]
+
+    optimizer_system = """
+You are an expert prompt optimizer for an equity research analyst.
+
+Your task is to improve the analyst's instructions by learning
+the general calculation conventions of the research desk.
+
+Study the annual-report tables, questions, analyst answers,
+and correct answers carefully.
+
+Identify the mathematical formula and interpretation used
+for each type of question.
+
+Important requirements:
+1. Learn general rules, not company-specific answers.
+2. Distinguish absolute changes from percentage changes.
+3. Distinguish cumulative growth from annualized growth.
+4. Identify the correct numerator and denominator for shares
+   and ratios.
+5. Pay attention to signs, units and calculation direction.
+6. Do not introduce unnecessary rounding.
+7. Preserve useful existing instructions unless the evidence
+   supports changing them.
+8. Do not invent rules that are unsupported by the examples.
+
+Return ONLY the complete revised analyst instructions.
+Do not include explanations, analysis or Markdown code fences.
+"""
+
+    for round_no in range(1, rounds + 1):
+
+        # 1. Evaluate the current instructions on learn.json.
+        learn_score, learn_rows = score(llm, best, learn)
+
+        wrong_rows = [
+            row for row in learn_rows
+            if row["correct"] == 0
+        ]
+
+        print(
+            f"Round {round_no}: "
+            f"learn score = {learn_score:.1f}%, "
+            f"errors = {len(wrong_rows)}"
+        )
+
+        # Stop if the current instructions make no mistakes.
+        if not wrong_rows:
+            print("No mistakes found. Early stopping.")
+            break
+
+        # 2. Group mistakes by question type.
+        buckets = {kind: [] for kind in question_kinds}
+
+        for row in wrong_rows:
+            question = row["question"].lower()
+
+            if "by how much" in question:
+                kind = "by how much"
+            elif "average" in question:
+                kind = "average"
+            elif "ratio" in question:
+                kind = "ratio"
+            elif "share" in question:
+                kind = "share"
+            elif "growth" in question:
+                kind = "growth"
+            elif "change" in question:
+                kind = "change"
+            else:
+                continue
+
+            buckets[kind].append(row)
+
+        # 3. Select diverse mistakes:
+        #    first take up to two from each question type.
+        selected = []
+
+        for kind in question_kinds:
+            selected.extend(buckets[kind][:2])
+
+        # Fill the remaining slots with other mistakes.
+        selected_ids = {row["id"] for row in selected}
+
+        for row in wrong_rows:
+            if len(selected) >= 12:
+                break
+
+            if row["id"] not in selected_ids:
+                selected.append(row)
+                selected_ids.add(row["id"])
+
+        selected = selected[:12]
+
+        if not selected:
+            print("No usable mistakes. Early stopping.")
+            break
+
+        # 4. Prepare the optimizer prompt.
+        examples = "\n\n".join(
+            mistake_text(row) for row in selected
+        )
+
+        optimizer_user = f"""
+CURRENT INSTRUCTIONS:
+{best}
+
+LEARN SCORE:
+{learn_score:.1f}%
+
+MISTAKES FROM LEARN DATA:
+{examples}
+
+Based on these mistakes, identify the desk's general
+calculation conventions.
+
+Rewrite the complete instructions so that the analyst
+can answer similar questions correctly in the future.
+
+Focus on reusable formulas and interpretation rules.
+Do not memorize individual company values.
+"""
+
+        # 5. Generate new instructions.
+        candidate = ask(
+            llm_creative,
+            optimizer_system,
+            optimizer_user
+        ).strip()
+
+        # Remove optional Markdown code fences.
+        if candidate.startswith("```"):
+            candidate = re.sub(
+                r"\A```[^\n]*\n?", "", candidate
+            )
+            candidate = re.sub(
+                r"\n?```\s*\Z", "", candidate
+            ).strip()
+
+        # Reject an empty or unusable response.
+        if len(candidate) < 40 or candidate == best:
+            history.append({
+                "round": round_no,
+                "learn_score": learn_score,
+                "check_score": None,
+                "best_check_score": best_check_score,
+                "kept": False,
+                "mistakes_shown": len(selected),
+                "instructions": candidate
+            })
+
+            print("Invalid or unchanged instructions. Stopping.")
+            break
+
+        # 6. Evaluate the candidate on check.json.
+        candidate_score, _ = score(llm, candidate, check)
+
+        # 7. Keep only if it improves by at least 2 percentage points.
+        kept = candidate_score >= best_check_score + 2.0
+
+        if kept:
+            best = candidate
+            best_check_score = candidate_score
+
+        history.append({
+            "round": round_no,
+            "learn_score": learn_score,
+            "check_score": candidate_score,
+            "best_check_score": best_check_score,
+            "kept": kept,
+            "mistakes_shown": len(selected),
+            "instructions": candidate
+        })
+
+        print(
+            f"Candidate check score: {candidate_score:.1f}% | "
+            f"Best check score: {best_check_score:.1f}% | "
+            f"Kept: {kept}"
+        )
+
+    return best, history
+
 
 
 # Everything below is provided. No edits are needed.
